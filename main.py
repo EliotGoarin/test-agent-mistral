@@ -152,7 +152,7 @@ async def _list_drive_tools() -> list[dict[str, Any]]:
     response = await client.beta.connectors.list_tools_async(
         connector_id_or_name=CONNECTOR_NAME
     )
-    tools = getattr(response, "tools", None) or []
+    tools = response if isinstance(response, list) else (getattr(response, "tools", None) or [])
     dumped: list[dict[str, Any]] = []
     for tool in tools:
         data = tool.model_dump() if hasattr(tool, "model_dump") else tool
@@ -227,6 +227,72 @@ async def _resolve_content_call(file_id: str) -> tuple[str, dict[str, Any]]:
     candidates.sort(key=lambda pair: _rank_tool(str(pair[0].get("name", ""))))
     tool, id_keys = candidates[0]
     return str(tool.get("name")), {id_keys[0]: file_id}
+
+
+async def _file_mime_type(file_id: str, metadata_tool: str) -> str | None:
+    try:
+        raw = await _call_drive_tool(metadata_tool, {"file_id": file_id})
+    except Exception:
+        return None
+    text = _content_text_from_tool_result(raw)
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        match = re.search(r'"mimeType"\s*:\s*"([^"]+)"', text)
+        return match.group(1) if match else None
+    file_obj = payload.get("file") if isinstance(payload, dict) and isinstance(payload.get("file"), dict) else payload
+    for key in ("mimeType", "mime_type"):
+        if isinstance(file_obj, dict) and file_obj.get(key):
+            return str(file_obj[key])
+    return None
+
+
+_EXPORTABLE_PREFIXES = ("application/vnd.google-apps.", "application/vnd.openxmlformats")
+
+
+async def _fetch_csv_text(file_id: str) -> str:
+    tools = await _list_drive_tools()
+    by_name = {str(tool.get("name")): tool for tool in tools}
+    if by_name.get("download_file_content"):
+        tool_name = "download_file_content"
+        arguments: dict[str, Any] = {"file_id": file_id}
+        metadata_tool = "get_file_metadata" if by_name.get("get_file_metadata") else None
+    else:
+        tool_name, arguments = await _resolve_content_call(file_id)
+        metadata_tool = next(
+            (name for name in by_name if "metadata" in name.lower()), None
+        )
+    mime = await _file_mime_type(file_id, metadata_tool) if metadata_tool else None
+    export_key = (
+        "export_mime_type"
+        if "export_mime_type" in _tool_param_names(by_name.get(tool_name, {}))
+        else None
+    )
+
+    async def attempt(with_export: bool) -> Any:
+        call_args = dict(arguments)
+        if with_export and export_key:
+            call_args[export_key] = "text/csv"
+        return await _call_drive_tool(tool_name, call_args)
+
+    needs_export = bool(mime and mime.startswith(_EXPORTABLE_PREFIXES))
+    try:
+        raw = await attempt(needs_export)
+    except agents.ToolError:
+        raise
+    except Exception as exc:
+        if not needs_export and export_key:
+            try:
+                raw = await attempt(True)
+            except Exception:
+                raise agents.ToolError(
+                    f"Le téléchargement du fichier {file_id} a échoué ({exc})."
+                ) from exc
+        else:
+            raise agents.ToolError(
+                f"Le téléchargement du fichier {file_id} a échoué ({exc})."
+            ) from exc
+    return _content_text_from_tool_result(raw)
 
 
 def _parse_csv(text: str) -> pd.DataFrame:
@@ -334,17 +400,7 @@ l'utilisateur.
             "identifiant de fichier. Demandez un lien de la forme "
             "https://drive.google.com/file/d/FILE_ID/view."
         )
-    tool_name, arguments = await _resolve_content_call(file_id)
-    try:
-        raw = await _call_drive_tool(tool_name, arguments)
-    except agents.ToolError:
-        raise
-    except Exception as exc:
-        raise agents.ToolError(
-            f"L'outil Google Drive '{tool_name}' a échoué ({exc}). Vérifiez que le "
-            "fichier existe et que la connexion Google Drive est active."
-        ) from exc
-    text = _content_text_from_tool_result(raw)
+    text = await _fetch_csv_text(file_id)
     frame = _parse_csv(text)
     dataset = _Dataset(name=name or file_id, df=frame, source=source[:300])
     dataset_id = _register(dataset)
@@ -381,18 +437,20 @@ async def _call_drive_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
 
 
 def _json_value(value: Any) -> Any:
-    if isinstance(value, float) and pd.isna(value):
-        return None
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, str)):
         return value
-    if isinstance(value, float):
-        rounded = round(float(value), 6)
-        return int(rounded) if rounded.is_integer() else rounded
     try:
         if pd.isna(value):
             return None
     except (TypeError, ValueError):
-        pass
+        return str(value)
+    if hasattr(value, "item") and not isinstance(value, (int, float)):
+        return _json_value(value.item())
+    if isinstance(value, float):
+        rounded = round(float(value), 6)
+        return int(rounded) if rounded.is_integer() else rounded
+    if isinstance(value, int):
+        return value
     return str(value)
 
 
